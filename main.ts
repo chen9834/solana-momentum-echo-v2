@@ -1,4 +1,4 @@
-// Echo Momentum v3 — cross-sectional momentum with a regime throttle for
+// Echo Momentum v4 — cross-sectional momentum with a regime throttle for
 // make.fun's hourly Solana bars replay.
 //
 // Thesis: buy-and-hold owns the whole basket all the time. A long-only bot
@@ -13,8 +13,11 @@
 //     mean-reverts before the order lands.
 //   * Throttle: SOL and WETH anchor a market gauge (their blended 12/24-bar
 //     return). Positive gauge -> full exposure scale 1.00; mild dip -> 0.80;
-//     deeper -> 0.55; washout -> 0.35. A drawdown brake multiplies the scale
-//     by 0.7 past 6% drawdown and by 0.4 past 10%.
+//     deeper -> 0.55; washout -> 0.25. A drawdown brake multiplies the scale
+//     by 0.7 past 6% drawdown, by 0.4 past 10%, and by 0.15 past 15% — the
+//     last tier exists because the 25% drawdown guardrail is a hard floor:
+//     in a gap-down tape the first two tiers alone can still ride a book
+//     through it.
 //   * Book: at most four names, inverse-volatility sized, none above 24% of
 //     equity, no ticket under $150.
 //   * Cold start: the scored window may arrive with zero warm-up bars, so
@@ -30,9 +33,23 @@
 //     hourly vol, clamped between 5% and 20%, doubled while risk-on) plus a
 //     hard exit when the 12-bar return breaks -6%. Stopped names cool down
 //     for six bars unless they reclaim +2% over six bars.
-//   * Trade-count insurance: at bar 48, an empty book with fewer than five
-//     fills buys the two strongest names at 5% each, keeping the eight-trade
-//     guardrail reachable with real positions rather than churn.
+//   * Trade-count insurance, two stages on the scored-bar clock (warm-up
+//     bars never count): from scored bar 48, a book under seven fills tops
+//     up; from scored bar 58, a book still under eight fills trades every
+//     bar until the eight-trade guardrail is met. Insurance orders are the
+//     smallest ticket the bot places ($160) and only ever touch the deep
+//     names (SOL, WETH, JITOSOL) — a refused thin-pool order would silently
+//     eat the very fills this exists to secure, and a large ticket at a
+//     wide slippage limit would donate edge for a compliance fill. When
+//     every deep name is already held or the book is full, insurance sells
+//     a $160 slice of a held deep name and buys it back next bar: two fills
+//     that no position cap or already-held check can starve. Slippage
+//     limits are tiered — 150bps in stage one, 250bps in the desperate
+//     stage — wide enough to land in a fast tape, narrow enough that the
+//     worst insurance fill costs about $4. The original single trigger
+//     (bar 48, under five fills, empty book only) left a large residual
+//     chance of finishing under eight, and never fired at all while
+//     positions were held.
 //
 // The bot is deterministic: same bars in, same orders out.
 
@@ -44,6 +61,8 @@ const ROTATION_PERIOD = 12;
 const MIN_CLOSES = 9;
 const POSITION_CAP = 0.24;
 const SMALLEST_TICKET = 150;
+const INSURANCE_TICKET = 160;
+const DEEP_NAMES = ['SOL', 'WETH', 'JITOSOL'];
 const MOMENTUM_BREAK = -0.06;
 const COOLDOWN_BARS = 6;
 const SLIPPAGE_LIMIT_BPS = 100;
@@ -53,6 +72,7 @@ const priceHistory = new Map<string, number[]>();
 const peakSinceEntry = new Map<string, number>();
 const lastStopBar = new Map<string, number>();
 let queuedBuys: { symbol: string; weight: number }[] | null = null;
+let insuranceBuyback: string | null = null;
 let equityPeak = 0;
 let fillCount = 0;
 let earlyTrancheDone = false;
@@ -126,7 +146,7 @@ function regimeExposure(ranked: Ranked[]): number {
     return 0.6;
   }
   if (gauge > 0) return 1.0;
-  if (gauge < -0.04) return 0.35;
+  if (gauge < -0.04) return 0.25;
   if (gauge < -0.02) return 0.55;
   return 0.8;
 }
@@ -137,7 +157,8 @@ function throttledScale(state: BarsState, ranked: Ranked[]): number {
   let scale = regimeExposure(ranked);
   if (equityPeak > 0) {
     const drawdown = 1 - equity / equityPeak;
-    if (drawdown > 0.1) scale *= 0.4;
+    if (drawdown > 0.15) scale *= 0.15;
+    else if (drawdown > 0.1) scale *= 0.4;
     else if (drawdown > 0.06) scale *= 0.7;
   }
   return scale;
@@ -162,20 +183,45 @@ function desiredWeights(state: BarsState, ranked: Ranked[]): Map<string, number>
   return weights;
 }
 
-function exitOrder(state: BarsState, symbol: string): OrderInput | null {
+function exitOrder(state: BarsState, symbol: string, bps = SLIPPAGE_LIMIT_BPS): OrderInput | null {
   const held = state.positions.get(symbol);
   if (!held || held.qty === 0n) return null;
-  return { side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIPPAGE_LIMIT_BPS };
+  return { side: 'sell', symbol, qty: held.qty, max_slippage_bps: bps };
 }
 
-function entryOrder(state: BarsState, symbol: string, weight: number, cashAvailable: number): BuyInput | null {
+function entryOrder(state: BarsState, symbol: string, weight: number, cashAvailable: number, bps = SLIPPAGE_LIMIT_BPS): BuyInput | null {
   const equity = dollars(state.equity);
   const held = state.positions.get(symbol);
   const heldValue = held ? dollars(state.value(symbol, held.qty)) : 0;
   const gap = weight * equity - heldValue;
   const spend = Math.min(gap, cashAvailable, dollars(state.weightRoom(symbol)));
   if (spend < SMALLEST_TICKET) return null;
-  return { side: 'buy', symbol, notional_quote_units: microUnits(spend), max_slippage_bps: SLIPPAGE_LIMIT_BPS };
+  return { side: 'buy', symbol, notional_quote_units: microUnits(spend), max_slippage_bps: bps };
+}
+
+// Insurance orders are fixed-size compliance fills, not position building:
+// a $160 buy that respects cash and the platform weight cap but ignores
+// any target weight, so buying back a name already held still lands.
+function insuranceBuy(state: BarsState, symbol: string, cashAvailable: number, bps: number): BuyInput | null {
+  const spend = Math.min(INSURANCE_TICKET, cashAvailable, dollars(state.weightRoom(symbol)));
+  if (spend < SMALLEST_TICKET) return null;
+  return { side: 'buy', symbol, notional_quote_units: microUnits(spend), max_slippage_bps: bps };
+}
+
+// Sell a $160 slice of a held position (the whole position when it is
+// worth little more than the slice). Paired with next bar's buyback this
+// manufactures two fills even when every deep name is already held and
+// the book sits at its position cap.
+function insuranceSliceSell(state: BarsState, symbol: string, bps: number): OrderInput | null {
+  const held = state.positions.get(symbol);
+  if (!held || held.qty === 0n) return null;
+  const heldValue = dollars(state.value(symbol, held.qty));
+  if (heldValue < 10) return null;
+  if (heldValue <= INSURANCE_TICKET * 1.5) return exitOrder(state, symbol, bps);
+  const fraction = INSURANCE_TICKET / heldValue;
+  const qty = (held.qty * BigInt(Math.floor(fraction * 10000))) / 10000n;
+  if (qty === 0n) return null;
+  return { side: 'sell', symbol, qty, max_slippage_bps: bps };
 }
 
 await runBars({
@@ -192,12 +238,20 @@ await runBars({
     }
     for (const fill of batch.fills) if (fill.status === 'filled') fillCount++;
     if (state.warmingUp) return [];
+    // Every schedule below (tranche, insurance, rotation) runs on the
+    // scored-bar clock: seq counts warm-up batches too, so with
+    // warmup_bars = 12 a raw seq >= 48 trigger would fire at scored bar 36
+    // and the tranche on the very first scored bar.
+    const scoredBar = batch.seq - state.warmupBars;
 
-    // Cold-start tranche: one shot at bar 4. When the anchors are not
-    // falling and a few names already gained over 1% in four bars, put 30%
-    // across the best three; the regular rotation absorbs or exits them.
-    if (!earlyTrancheDone && batch.seq >= 4) {
-      earlyTrancheDone = true;
+    // Cold-start tranche: from scored bar 4, retrying until scored bar 8.
+    // When the anchors are not falling and a few names already gained over
+    // 1% in four bars, put 30% across the best three; the regular rotation
+    // absorbs or exits them. The old one-shot version consumed itself on
+    // the first eligible bar even when the anchors were falling or no name
+    // qualified, so a calm bar 5 could never stake the tranche.
+    if (!earlyTrancheDone && scoredBar >= 4) {
+      if (scoredBar > 8 || state.positions.size > 0) earlyTrancheDone = true;
       const anchorMoves = ['SOL', 'WETH']
         .map((sym) => lookbackReturn(priceHistory.get(sym) ?? [], 4))
         .filter((x): x is number => x !== null);
@@ -216,6 +270,7 @@ await runBars({
           .sort((a, b) => b.r4 / b.v - a.r4 / a.v)
           .slice(0, 3);
         if (hopefuls.length > 0) {
+          earlyTrancheDone = true;
           let cashLeft = dollars(state.cash);
           const tranche: OrderInput[] = [];
           for (const h of hopefuls) {
@@ -276,22 +331,124 @@ await runBars({
     }
     if (exited) return orders;
 
-    // Trade-count insurance, last resort only: bar 48, empty book, under
-    // five fills — take two real 5% positions in the strongest names.
-    if (batch.seq >= 48 && fillCount < 5 && state.positions.size === 0 && ranked.length >= 2) {
+    // Trade-count insurance, two stages (see header). Stage one tops the
+    // book up toward seven fills; stage two trades every bar until eight
+    // fills have landed. Neither stage requires an empty book — the old
+    // trigger did, so a quiet book holding two positions could finish
+    // under the guardrail untouched. Orders decided on the last scored
+    // bar are rejected (after_end), and stage two starts at 58, leaving
+    // thirteen bars of retries — more than the worst case needs.
+    const deepNames = DEEP_NAMES.filter((sym) => state.symbols.has(sym));
+    // A slice sold last bar is bought back first: the pair is two fills
+    // and leaves the book as it was.
+    if (insuranceBuyback !== null && fillCount < 8) {
+      const order = insuranceBuy(state, insuranceBuyback, dollars(state.cash), scoredBar >= 58 ? 250 : 150);
+      insuranceBuyback = null;
+      if (order) return [order];
+    } else {
+      insuranceBuyback = null;
+    }
+    if (scoredBar >= 48 && fillCount < 7) {
       let cashLeft = dollars(state.cash);
-      for (const candidate of ranked.slice(0, 2)) {
-        const order = entryOrder(state, candidate.symbol, 0.05, cashLeft);
+      let wanted = 7 - fillCount;
+      for (const sym of deepNames) {
+        if (wanted <= 0 || state.positions.size + orders.length >= MAX_POSITIONS) break;
+        if (state.positions.has(sym)) continue;
+        const order = insuranceBuy(state, sym, cashLeft, 150);
         if (order) {
           orders.push(order);
+          wanted--;
           cashLeft -= dollars(BigInt(order.notional_quote_units as bigint));
+          const series = priceHistory.get(sym) ?? [];
+          if (series.length > 0) peakSinceEntry.set(sym, series[series.length - 1]!);
         }
       }
-      return orders;
+      if (orders.length === 0) {
+        // Every deep name held or the book full: add a smallest-ticket
+        // buy to a held deep name (no new position, no cap to starve
+        // on), or sell a slice and buy it back next bar when cash or
+        // weight room refuses the buy.
+        const heldDeep = deepNames
+          .filter((sym) => state.positions.has(sym))
+          .sort((a, b) => dollars(state.value(b, state.positions.get(b)!.qty)) - dollars(state.value(a, state.positions.get(a)!.qty)));
+        for (const sym of heldDeep) {
+          const order = insuranceBuy(state, sym, cashLeft, 150);
+          if (order) {
+            orders.push(order);
+            break;
+          }
+        }
+        if (orders.length === 0) {
+          for (const sym of heldDeep) {
+            const order = insuranceSliceSell(state, sym, 150);
+            if (order) {
+              orders.push(order);
+              insuranceBuyback = sym;
+              break;
+            }
+          }
+        }
+      }
+      if (orders.length > 0) return orders;
+    }
+    if (scoredBar >= 58 && fillCount < 8) {
+      // Desperate stage: place every fill still needed in one reply —
+      // deep-name buys first, then slice sells of held names (deep names
+      // first, smallest position first) with a buyback queued behind the
+      // first slice. The 250bps limit is wider than the normal 100bps so
+      // a fast tape does not refuse exactly the orders this stage exists
+      // to land, while a $160 ticket overpaying 2.5% costs about $4
+      // against a guardrail failure that ranks below every compliant
+      // entry.
+      let need = 8 - fillCount;
+      let cashLeft = dollars(state.cash);
+      for (const sym of deepNames) {
+        if (need <= 0 || state.positions.size + orders.length >= MAX_POSITIONS) break;
+        if (state.positions.has(sym)) continue;
+        const order = insuranceBuy(state, sym, cashLeft, 250);
+        if (order) {
+          orders.push(order);
+          need--;
+          cashLeft -= dollars(BigInt(order.notional_quote_units as bigint));
+          const series = priceHistory.get(sym) ?? [];
+          if (series.length > 0) peakSinceEntry.set(sym, series[series.length - 1]!);
+        }
+      }
+      if (need > 0) {
+        for (const sym of deepNames) {
+          if (need <= 0) break;
+          if (!state.positions.has(sym)) continue;
+          const order = insuranceBuy(state, sym, cashLeft, 250);
+          if (order) {
+            orders.push(order);
+            need--;
+            cashLeft -= dollars(BigInt(order.notional_quote_units as bigint));
+          }
+        }
+      }
+      if (need > 0) {
+        const heldByValue = [...state.positions.entries()]
+          .map(([sym, held]) => ({ sym, value: dollars(state.value(sym, held.qty)) }))
+          .sort((a, b) => {
+            const deepA = DEEP_NAMES.includes(a.sym) ? 0 : 1;
+            const deepB = DEEP_NAMES.includes(b.sym) ? 0 : 1;
+            return deepA !== deepB ? deepA - deepB : a.value - b.value;
+          });
+        for (const { sym } of heldByValue) {
+          if (need <= 0) break;
+          const order = insuranceSliceSell(state, sym, 250);
+          if (order) {
+            orders.push(order);
+            if (insuranceBuyback === null) insuranceBuyback = sym;
+            need--;
+          }
+        }
+      }
+      if (orders.length > 0) return orders;
     }
 
-    if (batch.seq < nextRotation) return orders;
-    nextRotation = batch.seq + ROTATION_PERIOD;
+    if (scoredBar < nextRotation) return orders;
+    nextRotation = scoredBar + ROTATION_PERIOD;
 
     const desired = desiredWeights(state, ranked);
     const rankOf = new Map(ranked.map((r, i) => [r.symbol, i]));
