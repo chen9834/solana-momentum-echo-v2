@@ -1,4 +1,4 @@
-// Echo Momentum v4 — cross-sectional momentum with a regime throttle for
+// Echo Momentum v5 — cross-sectional momentum with a regime throttle for
 // make.fun's hourly Solana bars replay.
 //
 // Thesis: buy-and-hold owns the whole basket all the time. A long-only bot
@@ -41,9 +41,8 @@
 //     names (SOL, WETH, JITOSOL) — a refused thin-pool order would silently
 //     eat the very fills this exists to secure, and a large ticket at a
 //     wide slippage limit would donate edge for a compliance fill. When
-//     every deep name is already held or the book is full, insurance sells
-//     a $160 slice of a held deep name and buys it back next bar: two fills
-//     that no position cap or already-held check can starve. Slippage
+//     every deep name is already held, insurance adds a smallest-ticket
+//     buy to a held deep name instead. Slippage
 //     limits are tiered — 150bps in stage one, 250bps in the desperate
 //     stage — wide enough to land in a fast tape, narrow enough that the
 //     worst insurance fill costs about $4. The original single trigger
@@ -72,7 +71,6 @@ const priceHistory = new Map<string, number[]>();
 const peakSinceEntry = new Map<string, number>();
 const lastStopBar = new Map<string, number>();
 let queuedBuys: { symbol: string; weight: number }[] | null = null;
-let insuranceBuyback: string | null = null;
 let equityPeak = 0;
 let fillCount = 0;
 let earlyTrancheDone = false;
@@ -201,27 +199,11 @@ function entryOrder(state: BarsState, symbol: string, weight: number, cashAvaila
 
 // Insurance orders are fixed-size compliance fills, not position building:
 // a $160 buy that respects cash and the platform weight cap but ignores
-// any target weight, so buying back a name already held still lands.
+// any target weight, so adding to a name already held still lands.
 function insuranceBuy(state: BarsState, symbol: string, cashAvailable: number, bps: number): BuyInput | null {
   const spend = Math.min(INSURANCE_TICKET, cashAvailable, dollars(state.weightRoom(symbol)));
   if (spend < SMALLEST_TICKET) return null;
   return { side: 'buy', symbol, notional_quote_units: microUnits(spend), max_slippage_bps: bps };
-}
-
-// Sell a $160 slice of a held position (the whole position when it is
-// worth little more than the slice). Paired with next bar's buyback this
-// manufactures two fills even when every deep name is already held and
-// the book sits at its position cap.
-function insuranceSliceSell(state: BarsState, symbol: string, bps: number): OrderInput | null {
-  const held = state.positions.get(symbol);
-  if (!held || held.qty === 0n) return null;
-  const heldValue = dollars(state.value(symbol, held.qty));
-  if (heldValue < 10) return null;
-  if (heldValue <= INSURANCE_TICKET * 1.5) return exitOrder(state, symbol, bps);
-  const fraction = INSURANCE_TICKET / heldValue;
-  const qty = (held.qty * BigInt(Math.floor(fraction * 10000))) / 10000n;
-  if (qty === 0n) return null;
-  return { side: 'sell', symbol, qty, max_slippage_bps: bps };
 }
 
 await runBars({
@@ -339,15 +321,6 @@ await runBars({
     // bar are rejected (after_end), and stage two starts at 58, leaving
     // thirteen bars of retries — more than the worst case needs.
     const deepNames = DEEP_NAMES.filter((sym) => state.symbols.has(sym));
-    // A slice sold last bar is bought back first: the pair is two fills
-    // and leaves the book as it was.
-    if (insuranceBuyback !== null && fillCount < 8) {
-      const order = insuranceBuy(state, insuranceBuyback, dollars(state.cash), scoredBar >= 58 ? 250 : 150);
-      insuranceBuyback = null;
-      if (order) return [order];
-    } else {
-      insuranceBuyback = null;
-    }
     if (scoredBar >= 48 && fillCount < 7) {
       let cashLeft = dollars(state.cash);
       let wanted = 7 - fillCount;
@@ -366,8 +339,7 @@ await runBars({
       if (orders.length === 0) {
         // Every deep name held or the book full: add a smallest-ticket
         // buy to a held deep name (no new position, no cap to starve
-        // on), or sell a slice and buy it back next bar when cash or
-        // weight room refuses the buy.
+        // on).
         const heldDeep = deepNames
           .filter((sym) => state.positions.has(sym))
           .sort((a, b) => dollars(state.value(b, state.positions.get(b)!.qty)) - dollars(state.value(a, state.positions.get(a)!.qty)));
@@ -378,24 +350,13 @@ await runBars({
             break;
           }
         }
-        if (orders.length === 0) {
-          for (const sym of heldDeep) {
-            const order = insuranceSliceSell(state, sym, 150);
-            if (order) {
-              orders.push(order);
-              insuranceBuyback = sym;
-              break;
-            }
-          }
-        }
       }
       if (orders.length > 0) return orders;
     }
     if (scoredBar >= 58 && fillCount < 8) {
       // Desperate stage: place every fill still needed in one reply —
-      // deep-name buys first, then slice sells of held names (deep names
-      // first, smallest position first) with a buyback queued behind the
-      // first slice. The 250bps limit is wider than the normal 100bps so
+      // deep-name buys first, then smallest-ticket adds to held deep
+      // names. The 250bps limit is wider than the normal 100bps so
       // a fast tape does not refuse exactly the orders this stage exists
       // to land, while a $160 ticket overpaying 2.5% costs about $4
       // against a guardrail failure that ranks below every compliant
@@ -423,24 +384,6 @@ await runBars({
             orders.push(order);
             need--;
             cashLeft -= dollars(BigInt(order.notional_quote_units as bigint));
-          }
-        }
-      }
-      if (need > 0) {
-        const heldByValue = [...state.positions.entries()]
-          .map(([sym, held]) => ({ sym, value: dollars(state.value(sym, held.qty)) }))
-          .sort((a, b) => {
-            const deepA = DEEP_NAMES.includes(a.sym) ? 0 : 1;
-            const deepB = DEEP_NAMES.includes(b.sym) ? 0 : 1;
-            return deepA !== deepB ? deepA - deepB : a.value - b.value;
-          });
-        for (const { sym } of heldByValue) {
-          if (need <= 0) break;
-          const order = insuranceSliceSell(state, sym, 250);
-          if (order) {
-            orders.push(order);
-            if (insuranceBuyback === null) insuranceBuyback = sym;
-            need--;
           }
         }
       }
